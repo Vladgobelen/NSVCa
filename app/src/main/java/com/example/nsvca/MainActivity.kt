@@ -5,24 +5,32 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
 import android.webkit.*
 import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessaging
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private val WEB_URL = "https://ns.fiber-gate.ru"
+
+    private val LOCAL_URL = "https://192.168.0.12:38593"
+    private val EXTERNAL_URL = "https://90.188.9.152:38593"
+
     private var wakeLock: PowerManager.WakeLock? = null
+    private val networkExecutor = Executors.newSingleThreadExecutor()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -42,78 +50,76 @@ class MainActivity : AppCompatActivity() {
 
         checkPermissions()
         setupWebView()
-        loadUrl()
+        resolveAndLoadUrl()
 
-        // 🔥 Аудио-настройки для WebRTC
+        // Аудио-настройки для WebRTC
         val audioManager = getSystemService(AUDIO_SERVICE) as AudioManager
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         audioManager.isSpeakerphoneOn = true
         audioManager.requestAudioFocus(
-            { focusChange -> },
+            { _ -> },
             AudioManager.STREAM_VOICE_CALL,
             AudioManager.AUDIOFOCUS_GAIN
         )
 
-        // 🔥 WakeLock для работы при заблокированном экране
+        // WakeLock для работы при заблокированном экране
         try {
             val powerManager = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "NSVCa::VoiceChatLock"
             )
-            wakeLock?.acquire(10*60*1000L) // 10 минут
+            wakeLock?.acquire(10 * 60 * 1000L) // 10 минут
         } catch (e: Exception) {
             // Игнорируем ошибку
         }
 
-        // 🔥 Обработка данных из уведомления (если приложение открыто)
+        // Обработка данных из уведомления (если приложение открыто)
         val intentData = intent
         val title = intentData?.getStringExtra("fcm_title")
         val body = intentData?.getStringExtra("fcm_body")
         val roomId = intentData?.getStringExtra("fcm_roomId")
-        
+
         if (!title.isNullOrEmpty() && !body.isNullOrEmpty()) {
-            // Передаем данные в WebView через нашу функцию-мост
             webView.evaluateJavascript(
                 "window.handleNativeNotification('$title', '$body', '$roomId');",
                 null
             )
         }
 
-        // 🔥🔥🔥 ПРИНУДИТЕЛЬНЫЙ ЗАПУСК FCM СЕРВИСА
+        // Принудительный запуск FCM сервиса
         try {
-            Log.d("MainActivity", "🔥 Starting MyFirebaseMessagingService manually...")
-            val intent = Intent(this, MyFirebaseMessagingService::class.java)
-            startService(intent)
-            Log.d("MainActivity", "✅ MyFirebaseMessagingService started")
+            Log.d("MainActivity", "Starting MyFirebaseMessagingService manually...")
+            val serviceIntent = Intent(this, MyFirebaseMessagingService::class.java)
+            startService(serviceIntent)
+            Log.d("MainActivity", "MyFirebaseMessagingService started")
         } catch (e: Exception) {
-            Log.e("MainActivity", "❌ Failed to start service", e)
+            Log.e("MainActivity", "Failed to start service", e)
         }
 
-        // 🔥🔥🔥 ПРИНУДИТЕЛЬНЫЙ ЗАПРОС FCM ТОКЕНА
+        // Принудительный запрос FCM токена
         try {
-            Log.d("MainActivity", "🔥 Requesting FCM token...")
+            Log.d("MainActivity", "Requesting FCM token...")
             FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
                 if (task.isSuccessful) {
                     val token = task.result
-                    Log.d("MainActivity", "✅✅✅ FCM Token: $token")
+                    Log.d("MainActivity", "FCM Token: $token")
                     MyFirebaseMessagingService.cachedToken = token
                 } else {
-                    Log.e("MainActivity", "❌ Failed to get FCM token", task.exception)
+                    Log.e("MainActivity", "Failed to get FCM token", task.exception)
                 }
             }
         } catch (e: Exception) {
-            Log.e("MainActivity", "❌ FCM registration error", e)
+            Log.e("MainActivity", "FCM registration error", e)
         }
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        // Если приложение уже открыто, обрабатываем новые данные
         val title = intent?.getStringExtra("fcm_title")
         val body = intent?.getStringExtra("fcm_body")
         val roomId = intent?.getStringExtra("fcm_roomId")
-        
+
         if (!title.isNullOrEmpty() && !body.isNullOrEmpty()) {
             webView.evaluateJavascript(
                 "window.handleNativeNotification('$title', '$body', '$roomId');",
@@ -145,6 +151,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupWebView() {
+        WebView.setWebContentsDebuggingEnabled(true)
+
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
@@ -154,25 +162,49 @@ class MainActivity : AppCompatActivity() {
         settings.setSupportZoom(false)
         settings.userAgentString = settings.userAgentString + " NSVCa/1.0"
 
-        // 🔥 Включаем фокус
         webView.isFocusable = true
         webView.isFocusableInTouchMode = true
 
-        // 🔥 Регистрируем интерфейс для вызова из JavaScript
         webView.addJavascriptInterface(WebAppInterface(), "AndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 return false
             }
+
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                val url = error?.url ?: ""
+                if (url.startsWith(LOCAL_URL) || url.startsWith(EXTERNAL_URL)) {
+                    handler?.proceed()
+                } else {
+                    handler?.cancel()
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                if (request?.isForMainFrame == true) {
+                    Log.e("MainActivity", "WebView load error: ${error?.description} (${error?.errorCode})")
+                }
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
                 runOnUiThread {
-                    // 🔥 Разрешаем ВСЕ ресурсы (аудио + видео)
                     request.grant(request.resources)
                 }
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+                Log.d(
+                    "WebViewJS",
+                    "[${consoleMessage.messageLevel()}] ${consoleMessage.message()} (${consoleMessage.sourceId()}:${consoleMessage.lineNumber()})"
+                )
+                return true
             }
 
             override fun onShowFileChooser(
@@ -224,10 +256,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadUrl() {
-        webView.loadUrl(WEB_URL)
+    private fun resolveAndLoadUrl() {
+        networkExecutor.execute {
+            val targetUrl = if (isServerReachable(LOCAL_URL, timeoutMs = 700)) {
+                Log.d("MainActivity", "Локальный сервер доступен: $LOCAL_URL")
+                LOCAL_URL
+            } else {
+                Log.d("MainActivity", "Локальный сервер недоступен, используем внешний: $EXTERNAL_URL")
+                EXTERNAL_URL
+            }
+
+            runOnUiThread {
+                webView.loadUrl(targetUrl)
+            }
+        }
     }
 
+    private fun isServerReachable(urlString: String, timeoutMs: Int): Boolean {
+        return try {
+            val uri = URI(urlString)
+            val host = uri.host ?: return false
+            val port = if (uri.port != -1) {
+                uri.port
+            } else if (uri.scheme.equals("https", ignoreCase = true)) {
+                443
+            } else {
+                80
+            }
+
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                true
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (webView.canGoBack()) {
             webView.goBack()
@@ -244,6 +310,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         releaseWakeLock()
+        networkExecutor.shutdownNow()
         webView.destroy()
     }
 
@@ -260,12 +327,9 @@ class MainActivity : AppCompatActivity() {
         wakeLock = null
     }
 
-    // 🔥 МОСТ МЕЖДУ JAVA И JAVASCRIPT
     inner class WebAppInterface {
         @JavascriptInterface
         fun showNotification(title: String, body: String, roomId: String) {
-            // Эта функция будет вызвана из Firebase сервиса
-            // Она передает данные в WebView
             runOnUiThread {
                 webView.evaluateJavascript(
                     "window.handleNativeNotification('$title', '$body', '$roomId');",
