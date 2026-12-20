@@ -1,0 +1,34 @@
+# 1. Запретить всё по умолчанию
+*
+
+# 2. Разрешить сам .gitignore
+!.gitignore
+
+# 3. Разрешить обход папок (обязательно для работы белого списка в Git)
+!*/
+
+# 4. Разрешить корневые файлы сборки и скрипты
+!build.gradle.kts
+!settings.gradle.kts
+!gradle.properties
+!gradlew
+!gradlew.bat
+!gradle/**
+!enT.sh
+
+# 5. Разрешить конфиги модуля, манифест, ресурсы и исходники (.kt/.java)
+!app/build.gradle.kts
+!app/proguard-rules.pro
+!app/src/**
+
+# 6. Жёстко заблокировать секреты, логи, IDE и артефакты сборки
+*firebase-adminsdk*.json
+google-services.json
+local.properties
+*.keystore
+*.jks
+output.txt
+.gradle/
+.idea/
+.idea/**
+**/build/
